@@ -40,6 +40,7 @@ export function createApp({store,hostToken,origin,trustProxy=0,staticDir=default
   const parse=express.json({limit:'8kb'});
   app.post('/api/requests',requestLimit,(req,res,next)=>{
     if(req.get('origin')!==origin||!req.is('application/json'))return res.status(403).json({message:'მოთხოვნა უარყოფილია.'});
+    if(Number(req.get('content-length')||0)>8192)return res.status(413).json({message:invalid});
     next();
   },parse,async(req,res)=>{
     const entry=validated(req.body);
