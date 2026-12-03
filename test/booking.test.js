@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {test} from 'node:test';
+import {PGlite} from '@electric-sql/pglite';
+import {createApp} from '../server/app.js';
+import {createStore,migrate} from '../server/db.js';
+import {todayInGeorgia,nextDay} from '../shared/booking.js';
+
+test('Tbilisi calendar boundary',()=>{
+ assert.equal(todayInGeorgia(new Date('2026-12-03T21:00:00Z')),'2026-12-04');
+ assert.equal(nextDay('2028-02-29'),'2028-03-01');
+});
+
+test('guest can submit a request, only authenticated host can read it',async t=>{
+ const db=new PGlite();
+ await migrate(db);
+ await migrate(db);
+ const token='fake-integration-test-only-token-0000';
+ const origin='https://guest.example';
+ const app=createApp({store:createStore(db),hostToken:token,origin});
+ const server=app.listen(0,'127.0.0.1');
+ await once(server,'listening');
+ t.after(async()=>{await new Promise(resolve=>server.close(resolve));await db.close();});
+ const root='http://127.0.0.1:'+server.address().port;
+ const post=(payload,site=origin)=>fetch(root+'/api/requests',{method:'POST',headers:{origin:site,'Content-Type':'application/json'},body:JSON.stringify(payload)});
+ const arrival=nextDay(todayInGeorgia()),departure=nextDay(arrival);
+ const sample={arrival,departure,room:'3',guests:'2',name:'Test <b>Guest</b>',email:'guest@example.com',note:'not a real booking'};
+ assert.equal((await post(sample,'https://other.example')).status,403);
+ assert.equal((await post({...sample,departure:arrival})).status,400);
+ assert.equal((await post({...sample,departure:'2099-02-31'})).status,400);
+ assert.equal((await post({...sample,room:'9'})).status,400);
+ assert.equal((await post({...sample,name:'abc\0def'})).status,400);
+ assert.equal((await post({...sample,note:'a'.repeat(9000)})).status,413);
+ const created=await post(sample);
+ assert.equal(created.status,201);
+ assert.equal(created.headers.get('cache-control'),'no-store');
+ const confirmation=await created.json();
+ assert.deepEqual(Object.keys(confirmation),['reference']);
+ const inbox=root+'/api/host/requests';
+ assert.equal((await fetch(inbox)).status,401);
+ assert.equal((await fetch(inbox,{headers:{Authorization:'Bearer '+token+'wrong'}})).status,401);
+ const host=await fetch(inbox,{headers:{Authorization:'Bearer '+token}});
+ assert.equal(host.status,200);
+ const {requests}=await host.json();
+ assert.equal(requests.length,1);
+ assert.equal(requests[0].id.slice(0,8).toUpperCase(),confirmation.reference);
+ assert.deepEqual([requests[0].arrival,requests[0].departure,requests[0].room,requests[0].email],[arrival,departure,'3','guest@example.com']);
+ const quotedInput=await post({...sample,note:"Guest's request"});
+ assert.equal(quotedInput.status,201);
+ assert.equal((await createStore(db).latest()).length,2);
+});
